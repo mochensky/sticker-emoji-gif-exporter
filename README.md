@@ -2,7 +2,7 @@
 
 Save stickers, custom emoji and GIFs from [exteraGram](https://exteragram.app/) to your Android device. Download a single emoji from a message, save a whole pack as a ZIP archive or export all your favorite stickers at once.
 
-Keep the original Telegram files or choose a format that works with your editor. For example, you can save static emoji as PNG images and animated stickers as MP4 videos.
+Keep the original Telegram files or choose a format that works with your editor. For example, you can save animated stickers as MP4 videos and static emoji as PNG images.
 
 [Download the plugin](https://github.com/mochensky/sticker-emoji-gif-exporter/releases) · Version **1.0.0** · Requires **exteraGram 13.1.1** or later on Android
 
@@ -26,7 +26,7 @@ By default, files go to `Downloads/Sticker, Emoji & GIF Exporter/`. Tap the path
 
 ## Choosing a format
 
-Open **Formats → Emoji** or **Formats → Stickers**. Each has its own **Static** and **Animated** settings. For GIFs, choose **MP4** or **GIF** directly under **Formats**.
+Open **Formats → Stickers** or **Formats → Emoji**. Each has its own **Static** and **Animated** settings. For GIFs, choose **MP4** or **GIF** directly under **Formats**.
 
 | Type | Setting | Default | Other formats |
 | --- | --- | --- | --- |
