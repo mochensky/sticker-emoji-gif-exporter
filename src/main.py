@@ -2,8 +2,12 @@ class EmojiExporterPlugin(BasePlugin):
     def install_chat_hooks(self):
         try:
             cls = find_class("org.telegram.ui.ChatActivity").getClass()
-            clicks = self.hook_all_methods(cls, "processSelectedOption", ChatActionHook(self))
-            if clicks and self.hook_all_methods(cls, "fillMessageMenu", FillChatMenuHook(self)):
+            clicks = self.track_hooks(
+                self.hook_all_methods(cls, "processSelectedOption", ChatActionHook(self))
+            )
+            if clicks and self.track_hooks(
+                self.hook_all_methods(cls, "fillMessageMenu", FillChatMenuHook(self))
+            ):
                 return True
         except Exception as e:
             self.log("direct chat menu unavailable: " + str(e))
@@ -89,6 +93,9 @@ class EmojiExporterPlugin(BasePlugin):
 
     def position_actions(self, views, pack=False):
         try:
+            weak = jclass("java.lang.ref.WeakReference")
+            self._views = [ref for ref in self._views if ref.get() is not None]
+            self._views.extend(weak(view) for view in views)
             if int(self.get_setting("menu_position", 0)) == 0:
                 place_actions(views, pack)
         except Exception as e:
@@ -136,6 +143,9 @@ class EmojiExporterPlugin(BasePlugin):
                 self._chat_items.append(item)
 
     def chat_action(self, ctx, kind):
+        if not self._active:
+            return
+
         try:
             msg = ctx.get("message")
             if msg is None or not msg.canForwardMessage():
@@ -183,6 +193,9 @@ class EmojiExporterPlugin(BasePlugin):
             self.export_error(e)
 
     def start_collection(self, kind, folder, account=None, msg=None, ids=None):
+        if not self._active:
+            return
+
         if self.busy:
             self.show_always(strings()["busy"])
             return
@@ -354,6 +367,9 @@ class EmojiExporterPlugin(BasePlugin):
             self.busy = False
 
     def sync_chat_actions(self):
+        if not self._active:
+            return
+
         if self._direct_chat:
             return
 
@@ -363,6 +379,9 @@ class EmojiExporterPlugin(BasePlugin):
             self.log("chat menu: " + str(e))
 
     def refresh_language(self):
+        if not self._active:
+            return
+
         try:
             language = telegram_language()
             if language != getattr(self, "_chat_language", None):
@@ -374,7 +393,56 @@ class EmojiExporterPlugin(BasePlugin):
         except Exception as e:
             self.log("language refresh failed: " + str(e))
 
+    def track_hooks(self, handles):
+        if handles:
+            self._hooks.extend(handles if isinstance(handles, (tuple, list)) else [handles])
+        return handles
+
+    def on_plugin_unload(self):
+        self._active = False
+        self.cancelled = True
+        self.current_alert = None
+        self.patched.clear()
+        self.progress_close(self._progress)
+
+        for handle in reversed(self._hooks):
+            try:
+                self.unhook_method(handle)
+            except Exception as error:
+                self.log("Unhook: " + str(error))
+        self._hooks.clear()
+
+        for item in self._chat_items:
+            try:
+                self.remove_menu_item(item)
+            except Exception as error:
+                self.log("Remove menu: " + str(error))
+        self._chat_items.clear()
+
+        refs, self._views = self._views, []
+
+        def clean_views():
+            for ref in refs:
+                try:
+                    view = ref.get()
+                    if view is None:
+                        continue
+                    view.setVisibility(8)
+                    view.setOnClickListener(None)
+                    parent = view.getParent()
+                    if parent is not None:
+                        parent.removeView(view)
+                except Exception as error:
+                    self.log("Remove view: " + str(error))
+
+        run_on_ui_thread(clean_views)
+
     def on_plugin_load(self):
+        self._active = True
+        self._hooks = []
+        self._views = []
+        self._chat_items = []
+        self._progress = None
         self.busy = False
         self.cancelled = False
         self._collection_account = None
@@ -389,17 +457,19 @@ class EmojiExporterPlugin(BasePlugin):
             viewer = jclass("org.telegram.ui.ContentPreviewViewer").getInstance()
             runnable = read_field(viewer, "showSheetRunnable")
             method = runnable.getClass().getDeclaredMethod("run")
-            self.hook_method(method, ShowSheetRunnableHook(self))
+            self.track_hooks(self.hook_method(method, ShowSheetRunnableHook(self)))
         except Exception as e:
             self.log("preview menu unavailable: " + str(e))
 
         self.install_alert_hooks()
 
         try:
-            self.hook_all_methods(
-                find_class("org.telegram.messenger.LocaleController"),
-                "applyLanguage",
-                LanguageChangeHook(self),
+            self.track_hooks(
+                self.hook_all_methods(
+                    find_class("org.telegram.messenger.LocaleController"),
+                    "applyLanguage",
+                    LanguageChangeHook(self),
+                )
             )
         except Exception as e:
             self.log("language hook unavailable: " + str(e))
@@ -409,7 +479,7 @@ class EmojiExporterPlugin(BasePlugin):
     def install_alert_hooks(self):
         try:
             header = jclass("org.telegram.ui.Components.EmojiPacksAlert$EmojiPackHeader")
-            self.hook_all_constructors(header.getClass(), EmojiHeaderHook(self))
+            self.track_hooks(self.hook_all_constructors(header.getClass(), EmojiHeaderHook(self)))
         except Exception as e:
             self.log("emoji header hook unavailable: " + str(e))
 
@@ -418,19 +488,19 @@ class EmojiExporterPlugin(BasePlugin):
             "org.telegram.ui.Components.EmojiPacksAlert",
         ):
             try:
-                self.hook_all_constructors(find_class(name), AlertCtorHook(self))
+                self.track_hooks(self.hook_all_constructors(find_class(name), AlertCtorHook(self)))
             except Exception as e:
                 self.log("alert hook unavailable %s: %s" % (name, e))
 
         try:
             item = find_class("org.telegram.ui.ActionBar.ActionBarMenuItem")
-            self.hook_all_methods(item, "toggleSubMenu", MenuToggleHook(self))
+            self.track_hooks(self.hook_all_methods(item, "toggleSubMenu", MenuToggleHook(self)))
         except Exception as e:
             self.log("menu toggle hook unavailable: " + str(e))
 
         try:
             options = find_class("org.telegram.ui.Components.ItemOptions")
-            self.hook_all_methods(options, "show", ItemOptionsShowHook(self))
+            self.track_hooks(self.hook_all_methods(options, "show", ItemOptionsShowHook(self)))
         except Exception as e:
             self.log("item options hook unavailable: " + str(e))
 
@@ -473,13 +543,14 @@ class EmojiExporterPlugin(BasePlugin):
             return None
 
         holder = {"stages": stages}
+        self._progress = holder
 
         def cancel():
             if not holder.get("closed"):
                 self.on_cancel()
 
         def run():
-            if holder.get("closed"):
+            if not self._active or holder.get("closed"):
                 return
 
             try:
@@ -578,6 +649,8 @@ class EmojiExporterPlugin(BasePlugin):
         if holder is None:
             return
 
+        if self._progress is holder:
+            self._progress = None
         holder["closed"] = True
 
         def run():
@@ -696,11 +769,17 @@ class EmojiExporterPlugin(BasePlugin):
             self.log("dismiss error: " + str(e))
 
     def on_copy_id(self, viewer, document):
+        if not self._active:
+            return
+
         AndroidUtilities.addToClipboard(str(document.id))
         BulletinHelper.show_copied_to_clipboard()
         self.dismiss_popup(viewer)
 
     def on_download(self, viewer, document):
+        if not self._active:
+            return
+
         self.dismiss_popup(viewer)
         if self.busy:
             self.show_always(strings()["busy"])
@@ -719,6 +798,9 @@ class EmojiExporterPlugin(BasePlugin):
             self.export_error(e)
 
     def on_download_pack(self, viewer, document, input_set):
+        if not self._active:
+            return
+
         self.dismiss_popup(viewer)
         if self.busy:
             self.show_always(strings()["busy"])
@@ -925,6 +1007,9 @@ class EmojiExporterPlugin(BasePlugin):
         return unique_sets, inputs
 
     def on_alert_download(self, alert):
+        if not self._active:
+            return
+
         t = strings()
         if self.busy:
             self.show_always(t["busy"])
@@ -948,6 +1033,9 @@ class EmojiExporterPlugin(BasePlugin):
         self.begin_export(sets, inputs, alert)
 
     def begin_export(self, sets, inputs, alert=None):
+        if not self._active:
+            return
+
         progress = None
 
         try:

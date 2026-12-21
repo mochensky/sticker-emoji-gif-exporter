@@ -30,6 +30,9 @@ class AlertCtorHook(MethodHook):
         self.plugin = plugin
 
     def after_hooked_method(self, param):
+        if not self.plugin._active:
+            return
+
         self.plugin.current_alert = param.thisObject
         self.plugin.patched = set()
 
@@ -39,6 +42,9 @@ class EmojiHeaderHook(MethodHook):
         self.plugin = plugin
 
     def after_hooked_method(self, param):
+        if not self.plugin._active:
+            return
+
         try:
             menu = read_field(param.thisObject, "optionsButton")
             if menu is not None:
@@ -52,6 +58,9 @@ class MenuToggleHook(MethodHook):
         self.plugin = plugin
 
     def before_hooked_method(self, param):
+        if not self.plugin._active:
+            return
+
         try:
             self.plugin.patch_alert_menu(param.thisObject)
         except Exception as e:
@@ -63,6 +72,9 @@ class ItemOptionsShowHook(MethodHook):
         self.plugin = plugin
 
     def before_hooked_method(self, param):
+        if not self.plugin._active:
+            return
+
         try:
             self.plugin.patch_item_options(param.thisObject)
         except Exception as e:
@@ -74,6 +86,9 @@ class ShowSheetRunnableHook(MethodHook):
         self.plugin = plugin
 
     def after_hooked_method(self, param):
+        if not self.plugin._active:
+            return
+
         try:
             viewer = jclass("org.telegram.ui.ContentPreviewViewer").getInstance()
             popup_window = get_private_field(viewer, "popupWindow")
@@ -94,6 +109,9 @@ class LanguageChangeHook(MethodHook):
         self.plugin = plugin
 
     def after_hooked_method(self, param):
+        if not self.plugin._active:
+            return
+
         run_on_ui_thread(self.plugin.refresh_language, 300)
 
 
@@ -191,6 +209,9 @@ class FillChatMenuHook(MethodHook):
         self.plugin = plugin
 
     def after_hooked_method(self, param):
+        if not self.plugin._active:
+            return
+
         if not self.plugin._direct_chat or len(param.args) != 4:
             return
 
@@ -221,6 +242,9 @@ class ChatActionHook(MethodHook):
         self.plugin = plugin
 
     def before_hooked_method(self, param):
+        if not self.plugin._active:
+            return
+
         if len(param.args) != 1:
             return
 
