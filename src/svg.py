@@ -1,4 +1,4 @@
-STILL_TGS = ("tgs", "webp", "png", "svg")
+STILL_TGS = ("tgs", "webp", "png", "svg", "jpg")
 
 
 def svg_document(width, height, body):
@@ -8,17 +8,43 @@ def svg_document(width, height, body):
     ).encode()
 
 
-def bitmap_svg(bitmap):
+def compress_bitmap(bitmap, fmt, quality=100):
+    formats = jclass("android.graphics.Bitmap$CompressFormat")
+    if fmt == "webp":
+        codec = getattr(formats, "WEBP_LOSSLESS" if quality == 100 else "WEBP_LOSSY", formats.WEBP)
+    else:
+        codec = formats.JPEG if fmt == "jpg" else formats.PNG
+
     out = jclass("java.io.ByteArrayOutputStream")()
-
     try:
-        if not bitmap.compress(jclass("android.graphics.Bitmap$CompressFormat").PNG, 100, out):
-            raise IOError("PNG compression failed")
+        if not bitmap.compress(codec, quality, out):
+            raise IOError(fmt.upper() + " compression failed")
 
-        data = base64.b64encode(bytes(out.toByteArray())).decode("ascii")
+        return bytes(out.toByteArray())
     finally:
         out.close()
 
+
+def fit_size(width, height, size, limit=None):
+    scale = size / max(width, height) if size else 1.0
+    if limit:
+        scale = min(scale, limit / max(width, height))
+
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def redraw_bitmap(bitmap, w, h, background=0):
+    config = jclass("android.graphics.Bitmap$Config").ARGB_8888
+    result = jclass("android.graphics.Bitmap").createBitmap(w, h, config)
+    result.eraseColor(jint(background))
+    bounds = jclass("android.graphics.Rect")(0, 0, w, h)
+    paint = jclass("android.graphics.Paint")(2)
+    jclass("android.graphics.Canvas")(result).drawBitmap(bitmap, None, bounds, paint)
+    return result
+
+
+def bitmap_svg(bitmap):
+    data = base64.b64encode(compress_bitmap(bitmap, "png")).decode("ascii")
     w, h = bitmap.getWidth(), bitmap.getHeight()
     return svg_document(
         w, h, f'<image width="{w}" height="{h}" xlink:href="data:image/png;base64,{data}"/>'
@@ -144,21 +170,23 @@ def tgs_svg(meta, bitmap):
     return bitmap_svg(bitmap)
 
 
-def write_still(bitmap, dest, fmt, meta=None):
-    if fmt == "svg":
-        with open(dest, "wb") as out:
-            out.write(tgs_svg(meta, bitmap) if meta else bitmap_svg(bitmap))
+def image_bytes(bitmap, fmt, options, meta=None):
+    if fmt == "svg" and meta:
+        return tgs_svg(meta, bitmap)
 
-        return
-
-    formats = jclass("android.graphics.Bitmap$CompressFormat")
-    codec = formats.PNG if fmt == "png" else getattr(formats, "WEBP_LOSSLESS", formats.WEBP)
-    out = FileOutputStream(dest)
+    size = bitmap.getWidth(), bitmap.getHeight()
+    target = fit_size(*size, options["size"])
+    ready = bitmap
+    if target != size or fmt == "jpg":
+        ready = redraw_bitmap(bitmap, *target, options["background"] if fmt == "jpg" else 0)
 
     try:
-        if not bitmap.compress(codec, 100, out):
-            raise RuntimeError("Image compression failed")
-
-        out.flush()
+        return bitmap_svg(ready) if fmt == "svg" else compress_bitmap(ready, fmt, 95 if fmt == "jpg" else 100)
     finally:
-        out.close()
+        if ready is not bitmap:
+            ready.recycle()
+
+
+def write_still(bitmap, dest, fmt, options, meta=None):
+    with open(dest, "wb") as out:
+        out.write(image_bytes(bitmap, fmt, options, meta))

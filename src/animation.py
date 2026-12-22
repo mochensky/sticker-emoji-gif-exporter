@@ -71,12 +71,18 @@ def check_video_motion(path, count, cancelled):
         reader.recycle()
 
 
-def convert_video_frames(source, target, dest, cancelled, report, still_format):
+def frame_limit(target, options):
+    limit = options["fps"] or (25 if target == "gif" else 30)
+    return min(50, limit) if target == "gif" else limit
+
+
+def convert_video_frames(source, kind, target, dest, cancelled, options, report, still_format):
     from bisect import bisect_right
 
     stamps, duration = video_timeline(source, cancelled)
     reader = sticker_decoder(source)
     first = output = None
+    video = target in ("mp4", "webm")
 
     try:
         config = jclass("android.graphics.Bitmap$Config").ARGB_8888
@@ -85,31 +91,26 @@ def convert_video_frames(source, target, dest, cancelled, report, still_format):
             raise RuntimeError("WebM: cannot decode first frame")
 
         first = initial.copy(config, False)
-        w, h = first.getWidth(), first.getHeight()
-        if target == "gif":
-            scale = min(1.0, 512 / max(w, h))
-            w, h = max(1, round(w * scale)), max(1, round(h * scale))
-        else:
+        w, h = fit_size(
+            first.getWidth(),
+            first.getHeight(),
+            options["size"],
+            None if options["size"] or video else 512,
+        )
+        if video:
             w, h = w + w % 2, h + h % 2
 
-        output = jclass("android.graphics.Bitmap").createBitmap(w, h, config)
-        canvas = jclass("android.graphics.Canvas")(output)
-        bounds = jclass("android.graphics.Rect")(0, 0, w, h)
-        paint = jclass("android.graphics.Paint")(2)
-        fps = max(1, min(30, round(len(stamps) * 1000000 / duration)))
+        if len(stamps) == 1 and target != "frame":
+            if target is None:
+                return True
 
-        frames = max(2, round(duration * fps / 1000000))
-        if target == "gif":
-            frames = max(2, min(len(stamps), round(duration * 15 / 1000000)))
-
-        if len(stamps) == 1:
             if still_format:
-                write_still(first, dest, still_format)
+                write_still(first, dest, still_format, options)
                 return still_format
 
             raise RuntimeError("WebM: only one video frame")
 
-        if still_format:
+        if target is None or (still_format and target != "frame"):
             for i in range(1, len(stamps)):
                 if cancelled():
                     raise InterruptedError()
@@ -121,22 +122,62 @@ def convert_video_frames(source, target, dest, cancelled, report, still_format):
                 if not first.sameAs(frame):
                     break
             else:
-                write_still(first, dest, still_format)
+                if target is None:
+                    return True
+
+                write_still(first, dest, still_format, options)
                 return still_format
+
+            if target is None:
+                return False
+
+        output = jclass("android.graphics.Bitmap").createBitmap(w, h, config)
+        canvas = jclass("android.graphics.Canvas")(output)
+        bounds = jclass("android.graphics.Rect")(0, 0, w, h)
+        paint = jclass("android.graphics.Paint")(2)
+        limit = frame_limit(target, options)
+        fps = max(1, min(limit, round(len(stamps) * 1000000 / duration)))
+        frames = max(2, round(duration * fps / 1000000))
+        if not video:
+            frames = max(2, min(len(stamps), round(duration * limit / 1000000)))
+
+        background = 0
+        if kind == "video":
+            background = -16777216
+        elif video:
+            background = options["background"]
 
         pos = -1
         frame = None
 
-        def render(i):
-            nonlocal reader, pos, frame
-            if cancelled():
-                raise InterruptedError()
+        def advance(wanted):
+            nonlocal pos, frame
+            while pos < wanted:
+                if cancelled():
+                    raise InterruptedError()
 
+                frame = reader.getNextFrame(False)
+                if frame is None:
+                    raise RuntimeError("WebM: missing frame %d" % (pos + 1))
+
+                pos += 1
+
+        def restart():
+            nonlocal reader, pos
+            reader.recycle()
+            reader = None
+            reader = sticker_decoder(source)
+            pos = -1
+
+        if target == "frame":
+            restart()
+            advance((len(stamps) - 1) * options["frame"] // 2)
+            write_still(frame, dest, "png", options)
+            return "png"
+
+        def render(i):
             if i == 0:
-                reader.recycle()
-                reader = None
-                reader = sticker_decoder(source)
-                pos = -1
+                restart()
 
             if report is not None:
                 report(i, frames)
@@ -146,23 +187,21 @@ def convert_video_frames(source, target, dest, cancelled, report, still_format):
                 if frames == len(stamps)
                 else max(0, bisect_right(stamps, (i * duration + duration // 2) // frames) - 1)
             )
+            advance(wanted)
+            if cancelled():
+                raise InterruptedError()
 
-            while pos < wanted:
-                frame = reader.getNextFrame(False)
-                if frame is None:
-                    raise RuntimeError("WebM: missing frame %d" % (pos + 1))
-
-                pos += 1
-
-            output.eraseColor(-16777216)
+            output.eraseColor(jint(background))
             canvas.drawBitmap(frame, None, bounds, paint)
             return output
 
-        if target == "gif":
-            encode_gif(dest, w, h, frames, duration / 1000, render, True)
-        else:
-            encode_video(dest, "mp4", w, h, fps, frames, render)
+        if video:
+            encode_video(dest, target, w, h, fps, frames, render)
             check_video_motion(dest, frames, cancelled)
+        else:
+            encode_animation(
+                dest, target, w, h, frames, duration / 1000, render, kind == "video", True
+            )
     finally:
         if reader is not None:
             reader.recycle()
@@ -173,15 +212,30 @@ def convert_video_frames(source, target, dest, cancelled, report, still_format):
             output.recycle()
 
 
+def tgs_bytes(data):
+    return data if data.startswith(b"\x1f\x8b") else gzip.compress(data, 9, mtime=0)
+
+
 def convert_animation(
-    source, kind, target, dest, cancelled, report=None, still_format=None, on_conversion=None
+    source,
+    kind,
+    target,
+    dest,
+    cancelled,
+    options,
+    report=None,
+    still_format=None,
+    on_conversion=None,
 ):
     if kind in ("webm", "video"):
-        return convert_video_frames(source, target, dest, cancelled, report, still_format)
+        return convert_video_frames(
+            source, kind, target, dest, cancelled, options, report, still_format
+        )
 
     Bitmap = jclass("android.graphics.Bitmap")
     config = jclass("android.graphics.Bitmap$Config").ARGB_8888
-    movie = lottie = drawable = bitmap = None
+    movie = lottie = drawable = bitmap = backdrop = None
+    video = target in ("mp4", "webm")
 
     try:
         if kind == "tgs":
@@ -224,11 +278,10 @@ def convert_animation(
         if min(width, height, duration, rate) <= 0:
             raise ValueError("Invalid animation metadata")
 
-        fps = min(rate, 15 if target == "gif" else 30)
+        fps = min(rate, frame_limit(target, options))
         frames = max(1, round(duration * fps / 1000))
-        scale = min(1.0, (512 if target == "gif" and kind != "tgs" else 1280) / max(width, height))
-        unit = 1 if target == "gif" else 2
-        w, h = [max(unit, round(n * scale / unit) * unit) for n in (width, height)]
+        limit = 512 if kind != "tgs" and not video else 1280
+        w, h = fit_size(width, height, options["size"], None if options["size"] else limit)
 
         if kind == "tgs" and lottie is None:
             Drawable = jclass("org.telegram.ui.Components.RLottieDrawable")
@@ -248,9 +301,19 @@ def convert_animation(
             if cancelled():
                 raise InterruptedError("Cancelled")
 
-            bitmap.eraseColor(0 if kind in ("tgs", "webm") else -16777216)
+            bitmap.eraseColor(jint(0))
             if lottie is not None:
-                if lottie.getFrame(sample, bitmap, True) < 0:
+                result = lottie.getFrame(sample, bitmap, True)
+                attempts = 0
+                while result == -5 and attempts < 100:
+                    if cancelled():
+                        raise InterruptedError("Cancelled")
+
+                    time.sleep(0.01)
+                    result = lottie.getFrame(sample, bitmap, True)
+                    attempts += 1
+
+                if result < 0:
                     raise RuntimeError("TGS render failed")
             elif drawable is not None:
                 drawable.setGeneratingFrame(sample)
@@ -266,46 +329,74 @@ def convert_animation(
             return bitmap
 
         still = False
-        if still_format and kind == "tgs":
+        if target is None:
+            return identical_frames(range(count), draw_sample, config)
+
+        if target == "frame":
+            last_sample = count - 1 if kind == "tgs" else duration * 1000 - 1
+            draw_sample(last_sample * options["frame"] // 2)
+        elif still_format and kind == "tgs":
             still = identical_frames(range(count), draw_sample, config)
 
         if cancelled():
             raise InterruptedError("Cancelled")
 
-        output = still_format if still else target
+        output = "png" if target == "frame" else still_format if still else target
         if on_conversion and output != kind:
             on_conversion(output)
 
-        if still or target in ("json", "tgs"):
+        if still or target in ("json", "tgs", "frame"):
             if output in ("json", "tgs"):
                 with open(dest, "wb") as out:
                     if output == "json":
                         out.write(payload)
                     else:
-                        with open(source, "rb") as src:
-                            out.write(src.read())
+                        out.write(tgs_bytes(payload))
             else:
-                write_still(bitmap, dest, output, meta)
+                write_still(bitmap, dest, output, options, meta if kind == "tgs" else None)
 
             return output
+
+        if video and (w % 2 or h % 2):
+            bitmap.recycle()
+            w, h = w + w % 2, h + h % 2
+            bitmap = Bitmap.createBitmap(w, h, config)
+            canvas = jclass("android.graphics.Canvas")(bitmap)
 
         def render(i):
             if report is not None:
                 report(i, frames)
 
             sample = i * count // frames if kind == "tgs" else i * duration * 1000 // frames
-            return draw_sample(sample)
+            frame = draw_sample(sample)
+            if backdrop is None:
+                return frame
 
-        if target == "gif":
-            encode_gif(dest, w, h, frames, duration, render)
+            backdrop.eraseColor(jint(options["background"]))
+            surface.drawBitmap(frame, 0.0, 0.0, None)
+            return backdrop
+
+        if video and options["background"] != -16777216:
+            backdrop = Bitmap.createBitmap(w, h, config)
+            surface = jclass("android.graphics.Canvas")(backdrop)
+
+        if not video:
+            encode_animation(dest, target, w, h, frames, duration, render)
         else:
             encode_video(dest, target, w, h, fps, frames, render)
     finally:
         if bitmap is not None:
             bitmap.recycle()
+        if backdrop is not None:
+            backdrop.recycle()
         if lottie is not None:
             lottie.recycle()
 
         if drawable is not None:
             drawable.releaseForGenerateCache()
             drawable.recycle(False)
+
+
+def is_motionless(source, kind, cancelled):
+    options = {"size": 0, "fps": 0, "background": 0, "frame": 0}
+    return bool(convert_animation(source, kind, None, None, cancelled, options))

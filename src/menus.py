@@ -25,6 +25,113 @@ class RunnableProxy(dynamic_proxy(Runnable)):
         self.fn()
 
 
+class SubMenuDelegate(
+    dynamic_proxy(jclass("org.telegram.ui.ActionBar.ActionBarMenuItem$ActionBarSubMenuItemDelegate"))
+):
+    def __init__(self, menu, original, fn):
+        super().__init__()
+        self.menu = menu
+        self.original = original
+        self.fn = fn
+
+    def restore(self):
+        menu, original, fn = self.menu, self.original, self.fn
+        self.menu = self.original = self.fn = None
+        if menu is not None:
+            menu.setSubMenuDelegate(original)
+
+        return original, fn
+
+    def onShowSubMenu(self):
+        original, fn = self.restore()
+        if original is not None:
+            original.onShowSubMenu()
+            fn()
+
+    def onHideSubMenu(self):
+        original, _ = self.restore()
+        if original is not None:
+            original.onHideSubMenu()
+
+
+class ItemClickListener(
+    dynamic_proxy(jclass("android.widget.AdapterView$OnItemClickListener"))
+):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def onItemClick(self, parent, view, position, item_id):
+        self.fn(view, int(position))
+
+
+class PickerAdapter(dynamic_proxy(jclass("android.widget.ListAdapter"))):
+    def __init__(self, items, picked):
+        super().__init__()
+        self.items = items
+        self.picked = picked
+        self.theme = jclass("org.telegram.ui.ActionBar.Theme")
+        self.image_view = jclass("org.telegram.ui.Components.BackupImageView")
+        self.location = jclass("org.telegram.messenger.ImageLocation")
+        self.params = jclass("android.widget.AbsListView$LayoutParams")
+        self.empty = cast(jclass("android.graphics.drawable.Drawable"), None)
+
+    def mark(self, view, position):
+        pack, index = self.items[position]
+        selected = index in self.picked.get(int(pack.set.id), ())
+        view.setAlpha(1.0 if selected else 0.4)
+        color = self.theme.getColor(self.theme.key_listSelector) if selected else 0
+        view.setBackground(self.theme.createRoundRectDrawable(AndroidUtilities.dp(8), color))
+
+    def getView(self, position, reused, parent):
+        dp = AndroidUtilities.dp
+        if reused is None:
+            view = self.image_view(parent.getContext())
+            view.setPadding(dp(4), dp(4), dp(4), dp(4))
+            view.setLayoutParams(self.params(-1, dp(54)))
+        else:
+            view = cast(self.image_view, reused)
+
+        pack, index = self.items[position]
+        location = self.location.getForDocument(pack.documents.get(index))
+        view.setImage(location, "48_48_firstframe", self.empty, pack)
+        self.mark(view, position)
+        return view
+
+    def getCount(self):
+        return len(self.items)
+
+    def isEmpty(self):
+        return not self.items
+
+    def getItem(self, position):
+        return None
+
+    def getItemId(self, position):
+        return position
+
+    def getItemViewType(self, position):
+        return 0
+
+    def getViewTypeCount(self):
+        return 1
+
+    def hasStableIds(self):
+        return True
+
+    def areAllItemsEnabled(self):
+        return True
+
+    def isEnabled(self, position):
+        return True
+
+    def registerDataSetObserver(self, observer):
+        pass
+
+    def unregisterDataSetObserver(self, observer):
+        pass
+
+
 class AlertCtorHook(MethodHook):
     def __init__(self, plugin):
         self.plugin = plugin
@@ -33,7 +140,8 @@ class AlertCtorHook(MethodHook):
         if not self.plugin._active:
             return
 
-        self.plugin.current_alert = param.thisObject
+        weak = jclass("java.lang.ref.WeakReference")
+        self.plugin.current_alert = weak(param.thisObject)
         self.plugin.patched = set()
 
 
@@ -62,7 +170,8 @@ class MenuToggleHook(MethodHook):
             return
 
         try:
-            self.plugin.patch_alert_menu(param.thisObject)
+            if len(param.args) == 2:
+                self.plugin.patch_alert_menu(param.thisObject)
         except Exception as e:
             self.plugin.log("alert menu patch error: " + str(e))
 

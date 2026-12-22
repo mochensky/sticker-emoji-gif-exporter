@@ -205,7 +205,7 @@ class EmojiExporterPlugin(BasePlugin):
         progress = None
 
         try:
-            self._collection_account = int(
+            self._account = int(
                 UserConfig.selectedAccount if account is None else account
             )
             progress = self.progress_open(
@@ -215,7 +215,7 @@ class EmojiExporterPlugin(BasePlugin):
                 target=self.run_collection, args=(kind, folder, msg, ids, progress), daemon=True
             ).start()
         except Exception as e:
-            self._collection_account = None
+            self._account = None
             self.progress_close(progress)
             self.busy = False
             self.export_error(e)
@@ -228,7 +228,7 @@ class EmojiExporterPlugin(BasePlugin):
             box.append((response, error))
             ready.set()
 
-        manager = ConnectionsManager.getInstance(self._collection_account)
+        manager = ConnectionsManager.getInstance(self._account)
         token = manager.sendRequest(request, ResponseDelegate(receive))
         limit = time.monotonic() + 35
 
@@ -253,6 +253,10 @@ class EmojiExporterPlugin(BasePlugin):
             req.hash = 0
 
             return self.request_documents(req, "stickers" if fav else "gifs")
+
+        if kind == "recent":
+            media = MediaDataController.getInstance(self._account)
+            return list(java_items(media.getRecentStickers(MediaDataController.TYPE_IMAGE)))
 
         if kind != "emoji":
             return [msg.getDocument()]
@@ -310,7 +314,7 @@ class EmojiExporterPlugin(BasePlugin):
                     if doc is None:
                         raise ValueError(t["error"])
 
-                    parent = msg if msg is not None else ("fav" if kind == "favorites" else "gif")
+                    parent = msg if msg is not None else PARENTS[kind]
                     if multi and progress is not None:
                         progress["item"] = (i, total)
 
@@ -362,7 +366,7 @@ class EmojiExporterPlugin(BasePlugin):
             if not self.cancelled:
                 self.export_error(e)
         finally:
-            self._collection_account = None
+            self._account = None
             self.progress_close(progress)
             self.busy = False
 
@@ -445,7 +449,10 @@ class EmojiExporterPlugin(BasePlugin):
         self._progress = None
         self.busy = False
         self.cancelled = False
-        self._collection_account = None
+        self._account = None
+        self._override = None
+        self._saved_root = None
+        self._found_root = "Download"
         self._direct_chat = False
         self._direct_chat = self.install_chat_hooks()
         self._chat_language = telegram_language()
@@ -504,15 +511,41 @@ class EmojiExporterPlugin(BasePlugin):
         except Exception as e:
             self.log("item options hook unavailable: " + str(e))
 
+    def alert_bulletins(self):
+        alert = self.live_alert()
+        container = read_field(alert, "containerView") if alert is not None else None
+        if container is None:
+            return None
+
+        frame = cast(jclass("android.widget.FrameLayout"), container)
+        provider = read_field(alert, "resourcesProvider")
+        resources = cast(jclass("org.telegram.ui.ActionBar.Theme$ResourcesProvider"), provider)
+        return jclass("org.telegram.ui.Components.BulletinFactory").of(frame, resources)
+
+    def show_bulletin(self, text, error=False):
+        def run():
+            try:
+                factory = self.alert_bulletins()
+                if factory is not None:
+                    icon_id = R.raw.error if error else R.raw.info
+                    factory.createSimpleBulletin(icon_id, text).show()
+                    return
+            except Exception as e:
+                self.log("alert bulletin failed: " + str(e))
+
+            (BulletinHelper.show_error if error else BulletinHelper.show_info)(text)
+
+        run_on_ui_thread(run)
+
     def show(self, text):
         if self.get_setting("notify", True):
-            run_on_ui_thread(lambda: BulletinHelper.show_info(text))
+            self.show_bulletin(text)
 
     def show_always(self, text):
-        run_on_ui_thread(lambda: BulletinHelper.show_info(text))
+        self.show_bulletin(text)
 
     def show_error(self, text):
-        run_on_ui_thread(lambda: BulletinHelper.show_error(text))
+        self.show_bulletin(text, True)
 
     def notify_start(self, progress, count, title=""):
         if (
@@ -663,12 +696,12 @@ class EmojiExporterPlugin(BasePlugin):
 
         run_on_ui_thread(run)
 
-    def open_folder(self, relative):
+    def open_folder(self, relative, root="Download"):
         context = ApplicationLoader.applicationContext
 
         try:
             uri_class = jclass("android.net.Uri")
-            doc_id = "primary:Download/" + relative
+            doc_id = "primary:" + root + "/" + relative
             uri = uri_class.parse(
                 "content://com.android.externalstorage.documents/document/"
                 + uri_class.encode(doc_id)
@@ -694,13 +727,20 @@ class EmojiExporterPlugin(BasePlugin):
         if not self.get_setting("notify", True):
             return
 
+        root = self._saved_root or "Download"
+        shown = "Downloads/" if root == "Download" else root + "/"
+        text = text.replace("Downloads/", shown)
+
         def run():
             try:
-                factory = jclass("org.telegram.ui.Components.BulletinFactory").of(
-                    get_last_fragment()
-                )
-                path = "Downloads/" + (location or relative)
-                action = RunnableProxy(lambda: self.open_folder(relative))
+                factory = self.alert_bulletins()
+                if factory is None:
+                    factory = jclass("org.telegram.ui.Components.BulletinFactory").of(
+                        get_last_fragment()
+                    )
+
+                path = shown + (location or relative)
+                action = RunnableProxy(lambda: self.open_folder(relative, root))
 
                 tagged = text.replace(path, "**" + path + "**", 1)
                 linked = AndroidUtilities.replaceSingleTag(tagged, action)
@@ -742,6 +782,12 @@ class EmojiExporterPlugin(BasePlugin):
             views.append(item)
 
         add(icon("msg_download"), t["dl"], lambda: self.on_download(viewer, document))
+        if self.get_setting("menu_as", True):
+            add(
+                icon("msg_customize", "msg_settings", "msg_download"),
+                t["dl_as"],
+                lambda: self.on_download_as(viewer, document),
+            )
 
         try:
             input_set = MessageObject.getInputStickerSet(document)
@@ -759,6 +805,19 @@ class EmojiExporterPlugin(BasePlugin):
             add(icon("msg_copy"), t["copy_id_item"], lambda: self.on_copy_id(viewer, document))
 
         self.position_actions(views)
+        if self.get_setting("hide_native", True):
+            self.hide_native_save(views)
+
+    def hide_native_save(self, views):
+        labels = menu_strings(("SaveToGallery",))
+        parent = views[0].getParent()
+        for i in range(parent.getChildCount()):
+            child = parent.getChildAt(i)
+            try:
+                if str(child.getTextView().getText()) in labels:
+                    child.setVisibility(8)
+            except Exception:
+                continue
 
     def dismiss_popup(self, viewer):
         try:
@@ -776,7 +835,84 @@ class EmojiExporterPlugin(BasePlugin):
         BulletinHelper.show_copied_to_clipboard()
         self.dismiss_popup(viewer)
 
-    def on_download(self, viewer, document):
+    def export_choices(self, document, account):
+        kind = kind_of(document)
+        path = get_file_loader(account).getPathToAttach(document, True)
+        source = None
+        if path and path.exists() and path.length() > 0:
+            source = str(path.getAbsolutePath())
+
+        still = kind in ("webp", "png")
+        if source and kind in ("tgs", "webm", "webp", "png"):
+            actual, animated = image_container(source)
+            kind = actual or kind
+            if actual in ("webp", "png"):
+                if animated:
+                    return []
+
+                still = True
+            else:
+                try:
+                    still = is_motionless(source, kind, lambda: not self._active)
+                except Exception as e:
+                    self.log("motion check: " + str(e))
+
+        if not still:
+            key = "gif" if kind == "video" else kind
+            return [(name, {key: fmt}) for fmt, name in format_names(key).items()]
+
+        images = {fmt: name for fmt, name in format_names("image").items() if fmt}
+        if kind == "tgs":
+            names = {"tgs": "TGS", "json": "JSON", **images}
+            return [(name, {"tgs": fmt, "still": fmt}) for fmt, name in names.items()]
+
+        if kind == "webm":
+            choices = [("WebM", {"webm": "webm"})]
+            return choices + [
+                (name, {"webm": fmt, "image": fmt}) for fmt, name in images.items()
+            ]
+
+        names = {kind: images[kind], **images}
+        return [(name, {"image": fmt}) for fmt, name in names.items()]
+
+    def on_download_as(self, viewer, document):
+        if not self._active:
+            return
+
+        account = int(UserConfig.selectedAccount)
+        self.dismiss_popup(viewer)
+
+        def show(choices):
+            if not self._active:
+                return
+
+            if not choices:
+                self.on_download(viewer, document)
+                return
+
+            from ui.alert import AlertDialogBuilder
+
+            try:
+                dialog = AlertDialogBuilder(get_last_fragment().getParentActivity())
+                dialog.set_title(strings()["dl_as"])
+                dialog.set_items(
+                    [name for name, _ in choices],
+                    lambda _, which: self.on_download(viewer, document, choices[int(which)][1]),
+                )
+                dialog.show()
+            except Exception as e:
+                self.export_error(e)
+
+        def prepare():
+            try:
+                choices = self.export_choices(document, account)
+                run_on_ui_thread(lambda: show(choices), 200)
+            except Exception as e:
+                self.export_error(e)
+
+        threading.Thread(target=prepare, daemon=True).start()
+
+    def on_download(self, viewer, document, override=None):
         if not self._active:
             return
 
@@ -790,9 +926,12 @@ class EmojiExporterPlugin(BasePlugin):
         progress = None
 
         try:
+            self._account = int(UserConfig.selectedAccount)
+            self._override = override
             progress = self.progress_open(single=True, defer=True)
             threading.Thread(target=self.run_single, args=(document, progress), daemon=True).start()
         except Exception as e:
+            self._account = self._override = None
             self.progress_close(progress)
             self.busy = False
             self.export_error(e)
@@ -811,11 +950,15 @@ class EmojiExporterPlugin(BasePlugin):
         self.begin_export([], [input_set])
 
     def live_alert(self):
-        alert = self.current_alert
-        if alert is None:
+        ref = self.current_alert
+        if ref is None:
             return None
 
         try:
+            alert = ref.get()
+            if alert is None:
+                return None
+
             return alert if alert.isShowing() else None
         except Exception:
             return None
@@ -845,11 +988,25 @@ class EmojiExporterPlugin(BasePlugin):
         if alert is None:
             return
 
-        key = ("menu", int(menu.hashCode()))
-        if key in self.patched or not self.menu_in_alert(menu, alert):
+        if not self.menu_in_alert(menu, alert):
             return
 
-        self.add_pack_action(menu, alert)
+        delegate = read_field(menu, "subMenuDelegate")
+        if delegate is None:
+            self.add_pack_action(menu, alert)
+            return
+
+        popup = read_field(menu, "popupWindow")
+        if popup is not None and popup.isShowing():
+            return
+
+        def add():
+            try:
+                self.add_pack_action(menu, alert)
+            except Exception as e:
+                self.log("alert menu patch error: " + str(e))
+
+        menu.setSubMenuDelegate(SubMenuDelegate(menu, delegate, add))
 
     def pack_menu_enabled(self, alert):
         emoji = "EmojiPacksAlert" in str(alert.getClass().getName())
@@ -866,28 +1023,35 @@ class EmojiExporterPlugin(BasePlugin):
         if not self.pack_menu_enabled(alert):
             return
 
-        key = ("menu", int(menu.hashCode()))
+        layout = read_field(menu, "popupLayout")
+        if layout is not None and layout.findViewWithTag(jint(ALERT_MENU_ID)) is not None:
+            return
 
-        try:
-            if menu.getSubItem(ALERT_MENU_ID) is not None:
-                return
-        except Exception:
-            if key in self.patched:
-                return
+        weak = jclass("java.lang.ref.WeakReference")
+        menu_ref, alert_ref = weak(menu), weak(alert)
 
-        item = menu.addSubItem(ALERT_MENU_ID, icon("msg_download"), strings()["dl_pack"])
+        def add(item_id, icon_id, text, action):
+            def click(*_):
+                try:
+                    menu_ref.get().closeSubMenu()
+                except Exception:
+                    pass
 
-        def click(*_):
-            try:
-                menu.closeSubMenu()
-            except Exception:
-                pass
+                target = alert_ref.get()
+                if target is not None:
+                    action(target)
 
-            self.on_alert_download(alert)
+            item = menu.addSubItem(item_id, icon_id, text)
+            item.setOnClickListener(OnClickListener(click))
+            return item
 
-        item.setOnClickListener(OnClickListener(click))
-        self.position_actions([item], True)
-        self.patched.add(key)
+        t = strings()
+        items = [add(ALERT_MENU_ID, icon("msg_download"), t["dl_pack"], self.on_alert_download)]
+        if self.get_setting("menu_pick", True):
+            select = icon("msg_select", "msg_download")
+            items.append(add(ALERT_PICK_ID, select, t["pick"], self.on_alert_pick))
+
+        self.position_actions(items, True)
         self.log("pack menu item added (ActionBarMenuItem)")
 
     def layout_texts(self, options):
@@ -924,19 +1088,29 @@ class EmojiExporterPlugin(BasePlugin):
             return
 
         self.patched.add(key)
-        options.add(
-            icon("msg_download"),
-            strings()["dl_pack"],
-            RunnableProxy(lambda: self.on_alert_download(alert)),
-        )
+        t = strings()
+        actions = [(icon("msg_download"), t["dl_pack"], self.on_alert_download)]
+        if self.get_setting("menu_pick", True):
+            actions.append((icon("msg_select", "msg_download"), t["pick"], self.on_alert_pick))
+
+        alert_ref = jclass("java.lang.ref.WeakReference")(alert)
+
+        def launch(action):
+            target = alert_ref.get()
+            if target is not None:
+                action(target)
+
+        for icon_id, text, action in actions:
+            options.add(icon_id, text, RunnableProxy(lambda run=action: launch(run)))
 
         try:
             layout = read_field(options, "lastLayout") or read_field(options, "layout")
             linear = layout.getItemsLinearLayout()
-            item = linear.getChildAt(linear.getChildCount() - 1)
+            count = linear.getChildCount()
+            items = [linear.getChildAt(count - n) for n in range(len(actions), 0, -1)]
 
-            if str(item.getTextView().getText()) == strings()["dl_pack"]:
-                self.position_actions([item], True)
+            if str(items[0].getTextView().getText()) == t["dl_pack"]:
+                self.position_actions(items, True)
         except Exception as e:
             self.log("pack placement: " + str(e))
 
@@ -1006,18 +1180,7 @@ class EmojiExporterPlugin(BasePlugin):
 
         return unique_sets, inputs
 
-    def on_alert_download(self, alert):
-        if not self._active:
-            return
-
-        t = strings()
-        if self.busy:
-            self.show_always(t["busy"])
-            return
-
-        self.busy = True
-        self.cancelled = False
-
+    def alert_packs(self, alert):
         try:
             sets, inputs = self.collect_packs(alert)
         except Exception as e:
@@ -1025,81 +1188,231 @@ class EmojiExporterPlugin(BasePlugin):
             sets, inputs = [], []
 
         self.log("found packs: %d loaded, %d by id" % (len(sets), len(inputs)))
-        if not sets and not inputs:
-            self.busy = False
-            self.show_error(t["no_pack"])
-            return
+        return sets, inputs
 
-        self.begin_export(sets, inputs, alert)
-
-    def begin_export(self, sets, inputs, alert=None):
+    def start_packs(self, sets, inputs, alert=None, picked=None):
         if not self._active:
             return
 
+        if self.busy:
+            self.show_always(strings()["busy"])
+            return
+
+        if not sets and not inputs:
+            self.show_error(strings()["no_pack"])
+            return
+
+        self.busy = True
+        self.cancelled = False
+        self.begin_export(sets, inputs, alert, picked)
+
+    def on_alert_download(self, alert):
+        self.start_packs(*self.alert_packs(alert), alert)
+
+    def on_alert_pick(self, alert):
+        if not self._active:
+            return
+
+        if self.busy:
+            self.show_always(strings()["busy"])
+            return
+
+        sets, inputs = self.alert_packs(alert)
+        self.busy = True
+        self.cancelled = False
+        self._account = int(UserConfig.selectedAccount)
+
+        def load():
+            packs = []
+            try:
+                packs = self.resolve_packs(sets, inputs)[0]
+            except Exception as e:
+                self.log("pack picker: " + str(e))
+            finally:
+                self._account = None
+                self.busy = False
+
+            if packs:
+                run_on_ui_thread(lambda: self.show_picker(packs))
+            else:
+                self.show_error(strings()["no_pack"])
+
+        threading.Thread(target=load, daemon=True).start()
+
+    def show_picker(self, packs):
+        if not self._active:
+            return
+
+        from ui.alert import AlertDialogBuilder
+
+        try:
+            activity = get_last_fragment().getParentActivity()
+            dp = AndroidUtilities.dp
+            items = [(pack, i) for pack in packs for i in range(pack.documents.size())]
+            picked = {}
+            adapter = PickerAdapter(items, picked)
+
+            def toggle(view, position):
+                pack, index = items[position]
+                picked.setdefault(int(pack.set.id), set()).symmetric_difference_update((index,))
+                adapter.mark(view, position)
+
+            grid = jclass("android.widget.GridView")(activity)
+            grid.setNumColumns(5)
+            grid.setPadding(dp(16), 0, dp(16), 0)
+            grid.setSelector(jclass("android.graphics.drawable.ColorDrawable")(0))
+            grid.setOnItemClickListener(ItemClickListener(toggle))
+            grid.setAdapter(adapter)
+
+            def download(dialog, _):
+                dialog.dismiss()
+                chosen = [pack for pack in packs if picked.get(int(pack.set.id))]
+                if chosen:
+                    self.start_packs(chosen, [], self.live_alert(), picked)
+
+            t = strings()
+            dialog = AlertDialogBuilder(activity)
+            dialog.set_title(t["pick"])
+            dialog.set_view(grid, min(380, (len(items) + 4) // 5 * 54))
+            dialog.set_positive_button(t["dl"], download)
+            dialog.set_negative_button(LocaleController.getString(R.string.Cancel))
+            dialog.show()
+        except Exception as e:
+            self.export_error(e)
+
+    def show_link_dialog(self):
+        from ui.alert import AlertDialogBuilder
+
+        try:
+            activity = get_last_fragment().getParentActivity()
+            theme = jclass("org.telegram.ui.ActionBar.Theme")
+            dp = AndroidUtilities.dp
+            field = jclass("org.telegram.ui.Components.EditTextBoldCursor")(activity)
+            field.setTextColor(theme.getColor(theme.key_dialogTextBlack))
+            field.setHintTextColor(theme.getColor(theme.key_dialogTextHint))
+            field.setHint("t.me/addstickers/…")
+            field.setBackground(None)
+            field.setPadding(dp(24), dp(8), dp(24), dp(8))
+            field_ref = jclass("java.lang.ref.WeakReference")(field)
+
+            def download(dialog, _):
+                inputs = []
+                for name in pack_names(str(field_ref.get().getText())):
+                    input_set = TLRPC.TL_inputStickerSetShortName()
+                    input_set.short_name = name
+                    inputs.append(input_set)
+
+                dialog.dismiss()
+                self.start_packs([], inputs)
+
+            t = strings()
+            dialog = AlertDialogBuilder(activity)
+            dialog.set_title(t["by_link"])
+            dialog.set_view(field)
+            dialog.set_positive_button(t["dl"], download)
+            dialog.set_negative_button(LocaleController.getString(R.string.Cancel))
+            dialog.show()
+        except Exception as e:
+            self.export_error(e)
+
+    def download_installed(self, emoji):
+        from ui.alert import AlertDialogBuilder
+
+        try:
+            media = MediaDataController.getInstance(UserConfig.selectedAccount)
+            kind = MediaDataController.TYPE_EMOJIPACKS if emoji else MediaDataController.TYPE_IMAGE
+            packs = list(java_items(media.getStickerSets(kind)))
+            t = strings()
+            if not packs:
+                self.show_always(t["empty"])
+                return
+
+            files = sum(pack.documents.size() for pack in packs if pack.documents is not None)
+
+            def download(dialog, _):
+                dialog.dismiss()
+                self.start_packs(packs, [])
+
+            dialog = AlertDialogBuilder(get_last_fragment().getParentActivity())
+            dialog.set_title(t["installed_emoji" if emoji else "installed_stickers"])
+            dialog.set_message(t["confirm"] % (len(packs), files))
+            dialog.set_positive_button(t["dl"], download)
+            dialog.set_negative_button(LocaleController.getString(R.string.Cancel))
+            dialog.show()
+        except Exception as e:
+            self.export_error(e)
+
+    def begin_export(self, sets, inputs, alert=None, picked=None):
         progress = None
 
         try:
+            self._account = int(UserConfig.selectedAccount)
             progress = self.progress_open(alert)
             threading.Thread(
-                target=self.run_alert_packs, args=(sets, inputs, progress), daemon=True
+                target=self.run_alert_packs, args=(sets, inputs, progress, picked), daemon=True
             ).start()
         except Exception as e:
+            self._account = None
             self.progress_close(progress)
             self.busy = False
             self.log("export start failed: " + str(e))
             self.show_error(strings()["error"])
 
-    def run_alert_packs(self, sets, inputs, progress):
-        try:
-            packs = []
-            known = set()
-            requested = set()
-            missing = False
+    def resolve_packs(self, sets, inputs):
+        packs = []
+        known = set()
+        requested = set()
+        missing = False
 
-            def keys(info):
-                result = set()
-                pid = getattr(info, "id", 0)
-                name = str(getattr(info, "short_name", "") or "").strip().lower()
+        def keys(info):
+            result = set()
+            pid = getattr(info, "id", 0)
+            name = str(getattr(info, "short_name", "") or "").strip().lower()
 
-                if pid:
-                    result.add(("id", int(pid)))
-                if name:
-                    result.add(("name", name))
+            if pid:
+                result.add(("id", int(pid)))
+            if name:
+                result.add(("name", name))
 
-                return result
+            return result
 
-            def add(pack):
-                info = keys(pack.set)
-                if info and info.intersection(known):
-                    return
+        def add(pack):
+            info = keys(pack.set)
+            if info and info.intersection(known):
+                return
 
-                known.update(info)
-                packs.append(pack)
+            known.update(info)
+            packs.append(pack)
 
-            for pack in sets:
-                if pack.documents is not None and pack.documents.size() > 0:
-                    add(pack)
+        for pack in sets:
+            if pack.documents is not None and pack.documents.size() > 0:
+                add(pack)
 
-            for input_set in inputs:
-                if self.cancelled:
-                    return
+        for input_set in inputs:
+            if self.cancelled:
+                break
 
-                info = keys(input_set)
-                if info.intersection(known) or info.intersection(requested):
-                    continue
+            info = keys(input_set)
+            if info.intersection(known) or info.intersection(requested):
+                continue
 
-                requested.update(info)
+            requested.update(info)
 
-                try:
-                    pack = self.fetch_set_blocking(input_set)
-                    if pack is None or pack.documents is None or not pack.documents.size():
-                        missing = True
-                    else:
-                        add(pack)
-                except Exception as e:
+            try:
+                pack = self.fetch_set_blocking(input_set)
+                if pack is None or pack.documents is None or not pack.documents.size():
                     missing = True
-                    self.log("pack lookup: " + str(e))
+                else:
+                    add(pack)
+            except Exception as e:
+                missing = True
+                self.log("pack lookup: " + str(e))
 
+        return packs, missing
+
+    def run_alert_packs(self, sets, inputs, progress, picked=None):
+        try:
+            packs, missing = self.resolve_packs(sets, inputs)
             if not self.cancelled and (missing or not packs):
                 self.show_error(strings()["error"])
 
@@ -1108,11 +1421,13 @@ class EmojiExporterPlugin(BasePlugin):
                 if self.cancelled:
                     break
 
-                self.run_pack(pack, progress, seen)
+                only = picked.get(int(pack.set.id)) if picked is not None else None
+                self.run_pack(pack, progress, seen, only)
         except Exception as e:
             self.log("pack export error: " + str(e))
             self.show_error(strings()["error"])
         finally:
+            self._account = None
             self.progress_close(progress)
             self.busy = False
 
@@ -1133,7 +1448,7 @@ class EmojiExporterPlugin(BasePlugin):
         return box.get("pack")
 
     def fetch_set(self, input_set, callback):
-        account = UserConfig.selectedAccount
+        account = self._account
 
         try:
             cached = MediaDataController.getInstance(account).getStickerSet(input_set, True)
@@ -1196,35 +1511,51 @@ class EmojiExporterPlugin(BasePlugin):
             if not self.cancelled:
                 self.export_error(e)
         finally:
+            self._account = self._override = None
             self.progress_close(progress)
             self.busy = False
 
+    def to_gallery(self):
+        return int(self.get_setting("destination", 0)) == 1
+
     def pack_files(self, relative):
         files = {}
+        self._found_root = "Download"
         if jclass("android.os.Build$VERSION").SDK_INT < 29:
-            root = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            for file in File(root, relative).listFiles() or []:
-                if file.isFile() and file.length() > 0:
-                    files[str(file.getName())] = str(file.getAbsolutePath())
+            roots = [Environment.DIRECTORY_DOWNLOADS]
+            if self.to_gallery():
+                roots.append(Environment.DIRECTORY_DCIM)
+
+            for name in roots:
+                root = Environment.getExternalStoragePublicDirectory(name)
+                for file in File(root, relative).listFiles() or []:
+                    if file.isFile() and file.length() > 0:
+                        self._found_root = str(name)
+                        files[str(file.getName())] = str(file.getAbsolutePath())
 
             return files
 
         resolver = ApplicationLoader.applicationContext.getContentResolver()
-        downloads = jclass("android.provider.MediaStore$Downloads").EXTERNAL_CONTENT_URI
-        cursor = resolver.query(
-            downloads,
-            ["_display_name", "_id"],
-            "relative_path=? AND _size>0 AND is_pending=0",
-            ["Download/" + relative + "/"],
-            None,
-        )
+        sources = [("Downloads", "Download/")]
+        if self.to_gallery():
+            sources.extend([("Images$Media", "DCIM/"), ("Video$Media", "DCIM/")])
 
-        if cursor is not None:
-            try:
-                while cursor.moveToNext():
-                    files[str(cursor.getString(0))] = str(cursor.getLong(1))
-            finally:
-                cursor.close()
+        for table, root in sources:
+            cursor = resolver.query(
+                jclass("android.provider.MediaStore$" + table).EXTERNAL_CONTENT_URI,
+                ["_display_name", "_id"],
+                "relative_path=? AND _size>0 AND is_pending=0",
+                [root + relative + "/"],
+                None,
+            )
+
+            if cursor is not None:
+                try:
+                    while cursor.moveToNext():
+                        self._found_root = root.rstrip("/")
+                        files[str(cursor.getString(0))] = str(cursor.getLong(1))
+                finally:
+                    cursor.close()
 
         return files
 
@@ -1269,6 +1600,7 @@ class EmojiExporterPlugin(BasePlugin):
                 if match:
                     by_id.setdefault(match.groups(), []).append(filename)
 
+        options = self.convert_options()
         signatures = []
         expected = []
         matched = set()
@@ -1279,29 +1611,29 @@ class EmojiExporterPlugin(BasePlugin):
             kind = kind_of(doc)
             emoji = custom_emoji(doc)
             formats = profiles[emoji]
-            ext = formats.get(kind, kind)
-
             name = self.build_name(doc, i + 1)
-            fallback = formats["webp"] if kind == "webm" and ext != "webm" else ""
-            if fallback and not emoji:
-                fallback = ""
-
-            if kind in ("webp", "png") and ext == "png":
-                fallback = "check-animation"
-
             identity = str(doc.id) if not use_zip and naming == NAME_NUM_ID else name
-            verify = kind == "webm" and ext in ("mp4", "gif")
-            if kind == "tgs":
-                fallback = formats["still"]
-                verify = ext != fallback
-                if verify:
-                    needs_manifest = True
+            ext, fallback, verify = kind, "", False
 
-            if kind == "webm" and verify:
-                needs_manifest = True
-                fallback += "|sequential-v1"
+            if kind in ("webp", "png"):
+                target = self.static_format(kind, formats, options)
+                verify = target is not None
+                ext = target or kind
+            elif kind == "tgs":
+                ext, fallback = formats["tgs"], formats["still"]
+                verify = (ext, fallback) != ("tgs", "tgs")
+            elif kind == "webm":
+                ext = formats["webm"]
+                verify = ext != "webm"
+                fallback = (formats["image"] or "webp") if verify and emoji else ""
 
-            signature = json.dumps([str(doc.id), identity, kind, ext, fallback])
+            needs_manifest = needs_manifest or verify
+            signature = [str(doc.id), identity, kind, ext, fallback]
+            if verify:
+                signature.extend(options.values())
+
+            signature = json.dumps(signature)
+            ext = "png" if ext == "frame" else ext
             signatures.append(signature)
             expected.append(name + "." + ext)
 
@@ -1331,7 +1663,11 @@ class EmojiExporterPlugin(BasePlugin):
                         ref == previous.get("ref")
                         and previous.get("docs") == signatures
                         and names == previous.get("entries")
-                    ) or (not needs_manifest and indexed and names == sorted(expected)):
+                    ) or (
+                        not needs_manifest
+                        and indexed
+                        and [n for n in names if n != "pack.json"] == sorted(expected)
+                    ):
                         matched.update(range(len(signatures)))
                         break
                 except Exception as e:
@@ -1348,7 +1684,48 @@ class EmojiExporterPlugin(BasePlugin):
             except Exception as e:
                 self.log("pack index: " + str(e))
 
-    def run_pack(self, pack, progress, seen=None):
+    def save_manifest(self, pack, location, subdir, zf=None):
+        if not self.get_setting("manifest", False):
+            return
+
+        data = self.pack_manifest(pack)
+        if zf is not None:
+            zf.writestr("pack.json", data)
+        elif "pack.json" not in self.pack_files(location):
+            self.save(subdir, "pack.json", "application/json", data)
+
+    def pack_manifest(self, pack):
+        emoji, keywords = {}, {}
+        for item in java_items(pack.packs) if pack.packs is not None else ():
+            for doc_id in java_items(item.documents):
+                emoji.setdefault(int(doc_id), []).append(str(item.emoticon))
+
+        for item in java_items(pack.keywords) if pack.keywords is not None else ():
+            keywords[int(item.document_id)] = [str(word) for word in java_items(item.keyword)]
+
+        items = []
+        for index, doc in enumerate(java_items(pack.documents), 1):
+            doc_id = int(doc.id)
+            items.append(
+                {
+                    "number": index,
+                    "id": str(doc_id),
+                    "emoji": emoji.get(doc_id) or [emoji_of(doc)],
+                    "keywords": keywords.get(doc_id, []),
+                }
+            )
+
+        name = str(pack.set.short_name or "")
+        section = "addemoji" if pack.set.emojis else "addstickers"
+        info = {
+            "title": str(pack.set.title or ""),
+            "name": name,
+            "link": f"https://t.me/{section}/{name}",
+            "items": items,
+        }
+        return json.dumps(info, ensure_ascii=False, indent=2).encode("utf-8")
+
+    def run_pack(self, pack, progress, seen=None, only=None):
         t = strings()
         zf = None
         tmp_path = None
@@ -1357,9 +1734,10 @@ class EmojiExporterPlugin(BasePlugin):
 
         try:
             docs = pack.documents
-            total = docs.size()
+            indexes = [i for i in range(docs.size()) if only is None or i in only]
+            total = len(indexes)
             short_name = str(pack.set.short_name or pack.set.title or "pack")
-            pack_name = safe_name(short_name, "pack")
+            pack_name = safe_name(short_name, "pack") + ("" if only is None else "_selected")
             use_zip = bool(self.get_setting("zip", False))
             subdir = ""
 
@@ -1379,6 +1757,7 @@ class EmojiExporterPlugin(BasePlugin):
 
             try:
                 skip, state = self.check_pack(pack, location, use_zip)
+                skip.intersection_update(indexes)
             except Exception as e:
                 self.log("pack check: " + str(e))
 
@@ -1387,6 +1766,11 @@ class EmojiExporterPlugin(BasePlugin):
 
             if total and len(skip) == total:
                 label = t["pack_exists"]
+                root = self._found_root
+                if not use_zip:
+                    self.save_manifest(pack, location, subdir)
+
+                self._saved_root = root
                 self.notify_saved(label + " | Downloads/" + location, open_path, location)
                 return
 
@@ -1399,17 +1783,17 @@ class EmojiExporterPlugin(BasePlugin):
                 )
                 zf = zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED)
 
-            loader = get_file_loader()
+            loader = get_file_loader(self._account)
             queued = set()
             if progress is None:
                 count = total - len(skip)
                 if seen is not None:
-                    pending = {int(docs.get(i).id) for i in range(total) if i not in skip}
+                    pending = {int(docs.get(i).id) for i in indexes if i not in skip}
                     count = len(pending - seen)
 
                 self.notify_start(progress, count, str(pack.set.title or short_name))
 
-            for i in range(total):
+            for i in indexes:
                 if self.cancelled:
                     return
 
@@ -1425,13 +1809,15 @@ class EmojiExporterPlugin(BasePlugin):
                 if not (path and path.exists() and path.length() > 0):
                     loader.loadFile(doc, pack, 1, 1)
 
+            self.save_manifest(pack, location, subdir, zf)
+
             remaining = total - len(skip)
             done = 0
             pack_seen = set(seen) if use_zip and seen is not None else seen
             ok = 0
             first_error = None
 
-            for i in range(total):
+            for i in indexes:
                 if self.cancelled:
                     break
 
@@ -1485,7 +1871,7 @@ class EmojiExporterPlugin(BasePlugin):
                 if ok > 0:
                     self._pack_output = None
                     self.save_file("", pack_name + ".zip", "application/zip", tmp_path)
-                    if state and ok == total and self._pack_output:
+                    if state and only is None and ok == total and self._pack_output:
                         state[2].update(ref=self._pack_output, docs=state[3], entries=entries)
                         dirty = True
 
@@ -1530,27 +1916,22 @@ class EmojiExporterPlugin(BasePlugin):
                     pass
 
     def ensure_file(self, doc, parent, progress=None, limit=95):
-        loader = (
-            get_file_loader(self._collection_account)
-            if self._collection_account is not None
-            else get_file_loader()
-        )
+        loader = get_file_loader(self._account)
 
         path = loader.getPathToAttach(doc, True)
         if path and path.exists() and path.length() > 0:
             return path
 
         loader.loadFile(doc, parent, 1, 1)
-        tracker = None
-        if progress is not None:
-            try:
-                key = loader.getAttachFileName(doc)
-                tracker = jclass("org.telegram.messenger.ImageLoader").getInstance()
-            except Exception:
-                tracker = None
+        try:
+            key = loader.getAttachFileName(doc)
+            tracker = jclass("org.telegram.messenger.ImageLoader").getInstance()
+        except Exception:
+            tracker = None
 
-        deadline = time.time() + FILE_TIMEOUT
-        while time.time() < deadline:
+        received = 0.0
+        deadline = time.monotonic() + FILE_TIMEOUT
+        while time.monotonic() < deadline:
             if self.cancelled:
                 return None
 
@@ -1559,7 +1940,12 @@ class EmojiExporterPlugin(BasePlugin):
                 try:
                     fraction = tracker.getFileProgress(key)
                     if fraction is not None:
-                        self.single_update(progress, 0, limit * min(1.0, float(str(fraction))))
+                        fraction = min(1.0, float(str(fraction)))
+                        if fraction > received:
+                            received = fraction
+                            deadline = time.monotonic() + FILE_TIMEOUT
+
+                        self.single_update(progress, 0, limit * fraction)
                 except Exception:
                     tracker = None
 
@@ -1591,17 +1977,40 @@ class EmojiExporterPlugin(BasePlugin):
         return int(self.get_setting(prefix + key, int(self.get_setting(key, 0))))
 
     def output_formats(self, emoji):
-        image = ("webp", "png", "svg")[self.format_index(emoji, "static_fmt")]
-        return {
-            "webp": image,
-            "png": "svg" if image == "svg" else "png",
+        formats = {
+            "image": (None, "png", "svg", "jpg", "webp")[self.format_index(emoji, "static_fmt")],
             "still": STILL_TGS[self.format_index(emoji, "still_tgs_fmt")],
-            "tgs": ("tgs", "json", "mp4", "webm", "gif")[self.format_index(emoji, "anim_fmt")],
-            "webm": ("webm", "mp4", "gif")[self.format_index(emoji, "video_fmt")],
+            "tgs": list(format_names("tgs"))[self.format_index(emoji, "anim_fmt")],
+            "webm": list(format_names("webm"))[self.format_index(emoji, "video_fmt")],
+            "gif": list(format_names("gif"))[int(self.get_setting("gif_fmt", 0))],
+        }
+        formats.update(self._override or {})
+        return formats
+
+    def convert_options(self):
+        return {
+            "size": SIZES[int(self.get_setting("size", 0))],
+            "fps": FRAME_RATES[int(self.get_setting("fps", 0))],
+            "background": BACKGROUNDS[int(self.get_setting("background", 0))],
+            "frame": int(self.get_setting("frame_pos", 0)),
         }
 
+    def static_format(self, kind, formats, options):
+        target = formats["image"]
+        return None if target == kind and not options["size"] else target
+
     def convert_file(
-        self, source, kind, target, name, subdir, zf, index, progress=None, still_format=None
+        self,
+        source,
+        kind,
+        target,
+        name,
+        subdir,
+        zf,
+        index,
+        options,
+        progress=None,
+        still_format=None,
     ):
         suffix = "." + target
         tmp = File.createTempFile(
@@ -1625,7 +2034,8 @@ class EmojiExporterPlugin(BasePlugin):
 
                     last, last_time = percent, now
                     item = progress.get("item")
-                    text = f"{label} | {target.upper()} | {percent}%"
+                    shown = "PNG" if target == "frame" else target.upper()
+                    text = f"{label} | {shown} | {percent}%"
 
                     if item:
                         text += " | %d/%d" % item
@@ -1658,6 +2068,7 @@ class EmojiExporterPlugin(BasePlugin):
                     target,
                     path,
                     lambda: self.cancelled,
+                    options,
                     report if progress is not None else None,
                     still_format,
                     on_conversion,
@@ -1686,7 +2097,8 @@ class EmojiExporterPlugin(BasePlugin):
                 {
                     "svg": header.startswith(b"<svg "),
                     "json": bool(header),
-                    "tgs": header.startswith(b"\x1f\x8b") or header.lstrip().startswith(b"{"),
+                    "tgs": header.startswith(b"\x1f\x8b"),
+                    "jpg": header.startswith(b"\xff\xd8\xff"),
                     "png": header.startswith(b"\x89PNG\r\n\x1a\n"),
                     "webp": header[:4] == b"RIFF" and header[8:12] == b"WEBP",
                     "gif": header.startswith(b"GIF89a"),
@@ -1700,6 +2112,7 @@ class EmojiExporterPlugin(BasePlugin):
                 mime = ("image/" if target in ("gif", "webp", "png") else "video/") + target
                 mime = {
                     "svg": "image/svg+xml",
+                    "jpg": "image/jpeg",
                     "json": "application/json",
                     "tgs": "application/octet-stream",
                 }.get(target, mime)
@@ -1728,21 +2141,20 @@ class EmojiExporterPlugin(BasePlugin):
         mime = str(doc.mime_type or "application/octet-stream")
         emoji = as_emoji or custom_emoji(doc)
         formats = self.output_formats(emoji)
+        options = self.convert_options()
 
         def conversion(kind):
             target = None
             if kind == "tgs":
                 target = formats["tgs"]
-                if target == formats["still"]:
+                if target == formats["still"] == "tgs":
                     return None
             elif kind == "webm":
                 target = formats["webm"] if formats["webm"] != "webm" else None
             elif kind == "gif" or mime == "video/mp4":
-                want_gif = int(self.get_setting("gif_fmt", 0)) == 1
-                if want_gif and kind != "gif":
-                    target = "gif"
-                elif not want_gif and kind == "gif":
-                    target = "mp4"
+                target = formats["gif"]
+                if target == ("gif" if kind == "gif" else "mp4"):
+                    target = None
 
             return target
 
@@ -1780,45 +2192,45 @@ class EmojiExporterPlugin(BasePlugin):
                 mime = TGS_MIME if kind == "tgs" else "video/webm"
                 target = conversion(kind)
 
+        static = self.static_format(kind, formats, options) if kind in ("webp", "png") else None
         if index == 0 and not announced:
-            if (kind == "webm" and target) or (kind in ("webp", "png") and formats[kind] != kind):
+            if static or (kind == "webm" and target):
                 self.start_conversion(progress)
 
         if target:
             still = formats["still"] if kind == "tgs" else None
-            if kind == "webm" and emoji:
-                still = formats["webp"]
+            if kind == "webm":
+                still = formats["image"] or "webp"
 
             return self.convert_file(
-                abs_path, kind, target, name, subdir, zf, index, progress, still
+                abs_path, kind, target, name, subdir, zf, index, options, progress, still
             )
 
         if progress is not None:
-            if kind in ("webp", "png") and formats[kind] != kind:
+            if static:
                 self.single_update(progress, 1, 50)
             else:
                 self.single_update(progress, 2, 95)
 
         if kind == "tgs":
             with open(abs_path, "rb") as f:
-                data = f.read()
+                data = tgs_bytes(f.read())
 
             self.put(zf, subdir, name + ".tgs", "application/octet-stream", data=data)
             return True
 
-        if kind in ("webp", "png") and formats[kind] != kind:
+        if static:
             bitmap = BitmapFactory.decodeFile(abs_path)
             if bitmap is None:
                 raise IOError("Image decode failed")
 
             try:
-                if formats[kind] == "svg":
-                    self.put(zf, subdir, name + ".svg", "image/svg+xml", data=bitmap_svg(bitmap))
-                else:
-                    self.put(zf, subdir, name + ".png", "image/png", bitmap=bitmap)
+                data = image_bytes(bitmap, static, options)
             finally:
                 bitmap.recycle()
 
+            mime = {"svg": "image/svg+xml", "jpg": "image/jpeg"}.get(static, "image/" + static)
+            self.put(zf, subdir, name + "." + static, mime, data)
             return True
 
         ext = (
@@ -1843,6 +2255,8 @@ class EmojiExporterPlugin(BasePlugin):
         relative = self.base_folder() + ("/" + subdir if subdir else "")
         resolver = uri = file = None
         self._pack_output = None
+        gallery = self.to_gallery() and mime in GALLERY_TYPES
+        root_name = "DCIM" if gallery else "Download"
 
         try:
             if self.cancelled:
@@ -1850,21 +2264,25 @@ class EmojiExporterPlugin(BasePlugin):
 
             if jclass("android.os.Build$VERSION").SDK_INT >= 29:
                 resolver = ApplicationLoader.applicationContext.getContentResolver()
-                downloads = jclass("android.provider.MediaStore$Downloads").EXTERNAL_CONTENT_URI
+                table = "Downloads"
+                if gallery:
+                    table = "Video$Media" if mime.startswith("video/") else "Images$Media"
+
+                collection = jclass("android.provider.MediaStore$" + table).EXTERNAL_CONTENT_URI
                 values = ContentValues()
                 values.put("_display_name", name)
                 values.put("mime_type", mime)
-                values.put("relative_path", "Download/" + relative)
+                values.put("relative_path", root_name + "/" + relative)
                 values.put("is_pending", jclass("java.lang.Integer")(1))
 
-                uri = resolver.insert(downloads, values)
+                uri = resolver.insert(collection, values)
                 if uri is None:
                     raise IOError("MediaStore insert failed")
 
                 out = resolver.openOutputStream(uri)
             else:
                 root = Environment.getExternalStoragePublicDirectory(
-                    Environment.DIRECTORY_DOWNLOADS
+                    Environment.DIRECTORY_DCIM if gallery else Environment.DIRECTORY_DOWNLOADS
                 )
                 folder = File(root, relative)
                 folder.mkdirs()
@@ -1902,6 +2320,12 @@ class EmojiExporterPlugin(BasePlugin):
                 self._pack_output = str(uri.getLastPathSegment())
             else:
                 self._pack_output = str(file.getAbsolutePath())
+                if gallery:
+                    jclass("android.media.MediaScannerConnection").scanFile(
+                        ApplicationLoader.applicationContext, [self._pack_output], None, None
+                    )
+
+            self._saved_root = root_name
         except Exception:
             try:
                 if uri is not None:
@@ -1913,28 +2337,11 @@ class EmojiExporterPlugin(BasePlugin):
 
             raise
 
-    def put(self, zf, subdir, name, mime, data=None, bitmap=None):
+    def put(self, zf, subdir, name, mime, data):
         if zf is None:
-            self.save(subdir, name, mime, data=data, bitmap=bitmap)
-            return
-
-        if bitmap is not None:
-            data = self.png_bytes(bitmap)
-
-        zf.writestr(name, data)
-
-    def png_bytes(self, bitmap):
-        out = jclass("java.io.ByteArrayOutputStream")()
-
-        try:
-            self.write_png(bitmap, out)
-            return bytes(out.toByteArray())
-        finally:
-            out.close()
-
-    def write_png(self, bitmap, out):
-        if not bitmap.compress(jclass("android.graphics.Bitmap$CompressFormat").PNG, 100, out):
-            raise IOError("PNG compression failed")
+            self.save(subdir, name, mime, data)
+        else:
+            zf.writestr(name, data)
 
     def save_file(self, subdir, name, mime, path):
         def write(out):
@@ -1951,16 +2358,11 @@ class EmojiExporterPlugin(BasePlugin):
 
         self.write_output(subdir, name, mime, write)
 
-    def save(self, subdir, name, mime, data=None, bitmap=None):
-        def write(out):
-            if bitmap is not None:
-                self.write_png(bitmap, out)
-            elif data:
-                out.write(data)
-            else:
-                raise IOError("Empty file")
+    def save(self, subdir, name, mime, data):
+        if not data:
+            raise IOError("Empty file")
 
-        self.write_output(subdir, name, mime, write)
+        self.write_output(subdir, name, mime, lambda out: out.write(data))
 
     def menu_settings(self):
         m = strings()
@@ -1996,6 +2398,12 @@ class EmojiExporterPlugin(BasePlugin):
                 Header(text=m["pack_menus"]),
                 Switch(key="menu_pack_sticker", text=m["sticker_packs"], default=True),
                 Switch(key="menu_pack_emoji", text=m["emoji_packs"], default=True),
+                Divider(text=""),
+                Header(text=m["extra"]),
+                Switch(key="menu_as", text=m["dl_as"], default=True),
+                Switch(key="menu_pick", text=m["pick"], default=True),
+                Switch(key="copy_id", text=m["copy_id_item"], default=True),
+                Switch(key="hide_native", text=m["hide_native"], default=True),
             ]
         )
 
@@ -2012,17 +2420,37 @@ class EmojiExporterPlugin(BasePlugin):
                 key=prefix + key,
                 text=label,
                 default=self.format_index(emoji, key),
-                items=[options[0] + " (" + t["original"] + ")", *options[1:]],
+                items=mark_original(options),
             )
 
         return [
             Header(text=static),
-            row("static_fmt", image, ["WebP/PNG", "PNG", "SVG"]),
-            row("still_tgs_fmt", vector, ["TGS", "WebP", "PNG", "SVG"]),
+            row("static_fmt", image, ["WebP/PNG", "PNG", "SVG", "JPG", "WebP"]),
+            row("still_tgs_fmt", vector, ["TGS", "WebP", "PNG", "SVG", "JPG"]),
             Divider(text=""),
             Header(text=animated),
-            row("anim_fmt", vector, ["TGS", "JSON", "MP4", "WebM", "GIF"]),
-            row("video_fmt", video, ["WebM", "MP4", "GIF"]),
+            row("anim_fmt", vector, list(format_names("tgs").values())),
+            row("video_fmt", video, list(format_names("webm").values())),
+        ]
+
+    def conversion_settings(self):
+        t = strings()
+        return [
+            Selector(
+                key="size",
+                text=t["size"],
+                default=0,
+                items=[t["original"].capitalize(), *(f"{size} px" for size in SIZES[1:])],
+            ),
+            Selector(
+                key="fps",
+                text=t["fps"],
+                default=0,
+                items=[t["auto"], *(f"{rate} FPS" for rate in FRAME_RATES[1:])],
+            ),
+            Selector(key="background", text=t["background"], default=0, items=list(t["colors"])),
+            Selector(key="frame_pos", text=t["frame_pos"], default=0, items=list(t["frames"])),
+            Divider(text=t["conversion_note"]),
         ]
 
     def open_author_link(self, url):
@@ -2048,8 +2476,9 @@ class EmojiExporterPlugin(BasePlugin):
                 key="gif_fmt",
                 text=t["media"][1],
                 default=0,
-                items=["MP4 (" + t["original"] + ")", "GIF"],
+                items=mark_original(list(format_names("gif").values())),
             ),
+            Text(text=t["conversion"], create_sub_fragment=self.conversion_settings),
             Divider(text=""),
             Header(text=t["sections"][1]),
             Selector(
@@ -2057,6 +2486,12 @@ class EmojiExporterPlugin(BasePlugin):
                 text=t["name_fmt"],
                 default=NAME_NUM_ID,
                 items=[t["name_id"], t["name_num_id"], t["name_num"], t["name_num_emoji"]],
+            ),
+            Selector(
+                key="destination",
+                text=t["destination"],
+                default=0,
+                items=["Downloads", t["gallery"]],
             ),
             Input(key="folder", text=t["folder"], default=DEFAULT_FOLDER, subtext=""),
             Switch(key="per_pack", text=t["per_pack"], default=True),
@@ -2078,6 +2513,7 @@ class EmojiExporterPlugin(BasePlugin):
                 ],
             ),
             Switch(key="zip", text=t["zip"], default=False),
+            Switch(key="manifest", text=t["manifest"], default=False),
             Switch(key="skip_duplicates", text=t["skip_duplicates"], default=False),
             Divider(text=""),
             Header(text=t["collections"]),
@@ -2091,12 +2527,31 @@ class EmojiExporterPlugin(BasePlugin):
                 icon="msg_download",
                 on_click=lambda *_: self.start_collection("saved_gifs", "Saved GIFs"),
             ),
+            Text(
+                text=t["recent"],
+                icon="msg_download",
+                on_click=lambda *_: self.start_collection("recent", "Recent Stickers"),
+            ),
+            Text(
+                text=t["installed_stickers"],
+                icon="msg_download",
+                on_click=lambda *_: self.download_installed(False),
+            ),
+            Text(
+                text=t["installed_emoji"],
+                icon="msg_download",
+                on_click=lambda *_: self.download_installed(True),
+            ),
+            Text(
+                text=t["by_link"],
+                icon="msg_link",
+                on_click=lambda *_: self.show_link_dialog(),
+            ),
             Divider(text=""),
             Header(text=t["sections"][2]),
             Text(text=t["context_menus"], create_sub_fragment=self.menu_settings),
             Switch(key="progress_dlg", text=t["progress_dlg"], default=True),
             Switch(key="notify", text=t["notify"], default=True),
-            Switch(key="copy_id", text=t["copy_id"], default=True),
             Divider(text=""),
             Header(text=author),
             Text(

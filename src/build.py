@@ -25,5 +25,5 @@ catalog = ast.literal_eval(
 for language, labels in catalog.items():
     if labels.keys() != catalog["en"].keys():
         raise ValueError(f"Check translation keys for {language}")
-output.write_text(source, encoding="utf-8")
+output.write_text(source, encoding="utf-8", newline="\n")
 print(output)

@@ -1,92 +1,200 @@
-def gif_lzw(pixels):
-    output = bytearray()
-    codes = {}
-    width, next_code = 9, 258
-    bits, count = 256, 9
-    prefix = pixels[0]
+class GifWriter:
+    unit = 10
 
-    for value in pixels[1:]:
-        key = (prefix << 8) | value
-        found = codes.get(key)
-        if found is not None:
-            prefix = found
-            continue
+    def __init__(self, out, w, h, opaque):
+        self.out, self.size, self.opaque = out, (w, h), opaque
+        self.previous = None
+        out.write(b"GIF89a" + struct.pack("<HHBBB", w, h, 0, 0, 0))
+        out.write(b"!\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00")
 
-        bits |= prefix << count
-        count += width
-        if next_code == 1 << width and width < 12:
-            width += 1
+    def encode(self, bitmap, pixels):
+        image = Image.frombuffer("RGBa", self.size, pixels, "raw", "RGBa", 0, 1).convert("RGBA")
+        colors = image.convert("RGB")
+        params = {}
 
-        if next_code < 4096:
-            codes[key] = next_code
-            next_code += 1
+        if self.opaque:
+            box = (0, 0, *self.size)
+            if self.previous is not None:
+                box = ImageChops.difference(colors, self.previous).getbbox() or (0, 0, 1, 1)
+
+            self.previous = colors
+            frame = colors.crop(box).quantize(256, dither=0)
         else:
-            bits |= 256 << count
-            count += width
-            codes.clear()
-            width, next_code = 9, 258
+            solid = image.getchannel("A").point([0] * 128 + [255] * 128)
+            box = solid.getbbox() or (0, 0, 1, 1)
+            frame = colors.crop(box).quantize(255, dither=0)
+            palette = (frame.getpalette() or [])[:765]
+            frame.putpalette(palette + [0] * (768 - len(palette)))
+            frame.paste(255, mask=ImageChops.invert(solid.crop(box)))
+            params["transparency"] = 255
 
-        while count >= 8:
-            output.append(bits & 255)
-            bits >>= 8
-            count -= 8
+        data = io.BytesIO()
+        frame.save(data, "GIF", optimize=False, interlace=0, **params)
+        return box, data.getvalue()
 
-        prefix = value
+    def write(self, frame, delay):
+        (left, top, right, bottom), data = frame
+        bits = data[10] & 7
+        pos = 13 + 3 * (2 << bits)
+        table = data[13:pos]
+        flags, transparent = 4 if self.opaque else 8, 0
 
-    bits |= prefix << count
-    count += width
-    if next_code == 1 << width and width < 12:
-        width += 1
+        while data[pos] == 0x21:
+            if data[pos + 1] == 0xF9 and data[pos + 3] & 1:
+                flags |= 1
+                transparent = data[pos + 6]
 
-    bits |= 257 << count
-    count += width
-    while count > 0:
-        output.append(bits & 255)
-        bits >>= 8
-        count -= 8
+            pos += 2
+            while data[pos]:
+                pos += data[pos] + 1
+            pos += 1
 
-    return output
+        layout = data[pos + 9]
+        pos += 10
+        if layout & 0x80:
+            bits = layout & 7
+            table = data[pos : pos + 3 * (2 << bits)]
+            pos += len(table)
+
+        self.out.write(struct.pack("<4BHBB", 0x21, 0xF9, 4, flags, delay, transparent, 0))
+        self.out.write(
+            struct.pack(
+                "<BHHHHB", 0x2C, left, top, right - left, bottom - top, 0x80 | layout & 0x40 | bits
+            )
+        )
+        self.out.write(table)
+        self.out.write(data[pos:-1])
+
+    def finish(self):
+        self.out.write(b";")
 
 
-def gif_start(out, w, h):
-    out.write(b"GIF89a" + struct.pack("<HHBBB", w, h, 247, 0, 0))
-    for i in range(256):
-        out.write(bytes(((i >> 5) * 255 // 7, ((i >> 2) & 7) * 255 // 7, (i & 3) * 85)))
+class ApngWriter:
+    unit = 1
 
-    out.write(b"!\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00")
+    def __init__(self, out, w, h, opaque):
+        self.out, self.size = out, (w, h)
+        self.previous = None
+        self.frames = self.sequence = 0
+        out.write(b"\x89PNG\r\n\x1a\n")
+        self.chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+        self.control = out.tell()
+        self.chunk(b"acTL", struct.pack(">II", 0, 0))
 
+    def chunk(self, name, data):
+        self.out.write(struct.pack(">I", len(data)) + name + data)
+        self.out.write(struct.pack(">I", zlib.crc32(name + data)))
 
-def gif_frame(out, w, h, rgba, delay, previous=None):
-    n = w * h
-    r = int.from_bytes(rgba[::4], "little") & int.from_bytes(b"\xe0" * n, "little")
-    g = (int.from_bytes(rgba[1::4], "little") >> 3) & int.from_bytes(b"\x1c" * n, "little")
-    b = (int.from_bytes(rgba[2::4], "little") >> 6) & int.from_bytes(b"\x03" * n, "little")
-    packed = r | g | b
+    def encode(self, bitmap, pixels):
+        image = Image.frombuffer("RGBa", self.size, pixels, "raw", "RGBa", 0, 1).convert("RGBA")
+        raw = Image.frombytes("CMYK", self.size, image.tobytes())
+        box = (0, 0, *self.size)
+        if self.previous is not None:
+            box = ImageChops.difference(raw, self.previous).getbbox() or (0, 0, 1, 1)
 
-    pixels = packed.to_bytes(n, "little")
-    top = 0
-    if previous is not None:
-        delta = packed ^ previous
-        if not delta:
-            w = h = 1
-            pixels = pixels[:1]
+        self.previous = raw
+        data = io.BytesIO()
+        image.crop(box).save(data, "PNG")
+        data = data.getvalue()
+
+        parts, pos = [], 8
+        while pos < len(data):
+            size = int.from_bytes(data[pos : pos + 4], "big")
+            if data[pos + 4 : pos + 8] == b"IDAT":
+                parts.append(data[pos + 8 : pos + 8 + size])
+            pos += size + 12
+
+        return box, b"".join(parts)
+
+    def write(self, frame, delay):
+        (left, top, right, bottom), data = frame
+        layout = (self.sequence, right - left, bottom - top, left, top, delay, 1000, 0, 0)
+        self.chunk(b"fcTL", struct.pack(">5IHHBB", *layout))
+        self.sequence += 1
+
+        if self.frames:
+            self.chunk(b"fdAT", struct.pack(">I", self.sequence) + data)
+            self.sequence += 1
         else:
-            top = ((delta & -delta).bit_length() - 1) // (8 * w)
-            bottom = (delta.bit_length() - 1) // (8 * w) + 1
-            pixels = pixels[top * w : bottom * w]
-            h = bottom - top
+            self.chunk(b"IDAT", data)
 
-    out.write(b"!\xf9\x04\x04" + struct.pack("<H", delay) + b"\x00\x00,")
-    out.write(struct.pack("<HHHHBB", 0, top, w, h, 0, 8))
-    data = gif_lzw(pixels)
+        self.frames += 1
 
-    for i in range(0, len(data), 255):
-        block = data[i : i + 255]
-        out.write(bytes([len(block)]))
-        out.write(block)
+    def finish(self):
+        self.chunk(b"IEND", b"")
+        self.out.seek(self.control)
+        self.chunk(b"acTL", struct.pack(">II", self.frames, 0))
 
-    out.write(b"\x00")
-    return packed
+
+class WebpWriter:
+    unit = 1
+
+    def __init__(self, out, w, h, opaque):
+        self.out, self.size = out, (w, h)
+        canvas = (w - 1).to_bytes(3, "little") + (h - 1).to_bytes(3, "little")
+        out.write(b"RIFF\x00\x00\x00\x00WEBP")
+        self.chunk(b"VP8X", b"\x12\x00\x00\x00" + canvas)
+        self.chunk(b"ANIM", b"\x00" * 6)
+
+    def chunk(self, name, data):
+        self.out.write(name + struct.pack("<I", len(data)) + data + b"\x00" * (len(data) % 2))
+
+    def encode(self, bitmap, pixels):
+        data = compress_bitmap(bitmap, "webp", 90)
+        parts, pos = [], 12
+        while pos + 8 <= len(data):
+            size = int.from_bytes(data[pos + 4 : pos + 8], "little")
+            end = pos + 8 + size + size % 2
+            if data[pos : pos + 4] in (b"ALPH", b"VP8 ", b"VP8L"):
+                parts.append(data[pos:end])
+            pos = end
+
+        if not parts:
+            raise RuntimeError("WebP: frame compression failed")
+
+        return b"".join(parts)
+
+    def write(self, frame, delay):
+        w, h = self.size
+        layout = (0, 0, w - 1, h - 1, delay)
+        header = b"".join(value.to_bytes(3, "little") for value in layout)
+        self.chunk(b"ANMF", header + b"\x02" + frame)
+
+    def finish(self):
+        size = self.out.tell() - 8
+        self.out.seek(4)
+        self.out.write(struct.pack("<I", size))
+
+
+def encode_animation(dest, fmt, w, h, frames, duration, render, opaque=False, require_motion=False):
+    buffer = jclass("java.nio.ByteBuffer").allocate(w * h * 4)
+    previous = pending = None
+    start = count = 0
+
+    with open(dest, "wb") as out:
+        writer = {"gif": GifWriter, "png": ApngWriter, "webp": WebpWriter}[fmt](out, w, h, opaque)
+
+        for i in range(frames):
+            bitmap = render(i)
+            buffer.clear()
+            bitmap.copyPixelsToBuffer(buffer)
+            pixels = bytes(buffer.array())
+            if pixels == previous:
+                continue
+
+            now = round(i * duration / (frames * writer.unit))
+            if pending is not None:
+                writer.write(pending, min(65535, max(1, now - start)))
+
+            pending = writer.encode(bitmap, pixels)
+            previous, start = pixels, now
+            count += 1
+
+        writer.write(pending, min(65535, max(1, round(duration / writer.unit) - start)))
+        writer.finish()
+
+    if require_motion and count < 2:
+        raise RuntimeError(fmt.upper() + ": no frame changes detected")
 
 
 def rgba_to_i420(data, w, h):
@@ -232,7 +340,7 @@ def encode_stream(path, fmt, w, h, fps, frames, render, planar):
                 canvas = surface.lockHardwareCanvas()
 
                 try:
-                    canvas.drawColor(-16777216)
+                    canvas.drawColor(jint(-16777216))
                     canvas.drawBitmap(bitmap, 0.0, 0.0, None)
                 finally:
                     surface.unlockCanvasAndPost(canvas)
@@ -270,26 +378,3 @@ def identical_frames(samples, draw, config):
     finally:
         if first is not None:
             first.recycle()
-
-
-def encode_gif(dest, w, h, frames, duration, render, require_motion=False):
-    buf = jclass("java.nio.ByteBuffer").allocate(w * h * 4)
-    changed = False
-    with open(dest, "wb") as out:
-        gif_start(out, w, h)
-        previous = None
-        for i in range(frames):
-            buf.clear()
-            render(i).copyPixelsToBuffer(buf)
-            delay = round((i + 1) * duration / (10 * frames)) - round(i * duration / (10 * frames))
-            packed = gif_frame(out, w, h, bytes(buf.array()), max(1, delay), previous)
-
-            if previous is not None and packed != previous:
-                changed = True
-
-            previous = packed
-
-        out.write(b";")
-
-    if require_motion and not changed:
-        raise RuntimeError("GIF: no frame changes detected")
