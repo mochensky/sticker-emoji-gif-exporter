@@ -151,7 +151,7 @@ If a complete pack has already been exported, the plugin shows its location inst
 
 ## Menus and progress
 
-Under **Context menus**, choose which export buttons appear in chats, previews and pack menus. **Button placement** puts them near related actions or at the bottom of the menu. You can also hide **Export as…**, **Choose from pack** and **Copy ID**. The plugin hides the similar **Save to Gallery** button that exteraGram adds to this menu. Turn off **Hide the built-in “Save to Gallery”** to bring it back.
+Under **Context menus**, choose which export buttons appear in chats, previews and pack menus. **Button placement** puts them near related actions or at the bottom of the menu. You can also hide **Export as…**, **Choose from pack** and **Copy ID**. The plugin hides the similar **Save to Gallery** button that exteraGram adds to this menu. Turn off **Hide the built-in "Save to Gallery"** to bring it back.
 
 The progress window shows downloading and conversion. Tap **Cancel** to stop the export, files already saved stay on your device.
 
@@ -160,10 +160,10 @@ The progress window shows downloading and conversion. Tap **Cancel** to stop the
 | Problem | What to do |
 | --- | --- |
 | There is no **Export** button | Check the switches under **Context menus** and make sure the plugin is enabled. |
-| **Save to Gallery** has disappeared | Turn off **Hide the built-in “Save to Gallery”** under **Context menus**. |
+| **Save to Gallery** has disappeared | Turn off **Hide the built-in "Save to Gallery"** under **Context menus**. |
 | Files are not in the gallery | Set **Save to** to **Gallery**. TGS, JSON, SVG and ZIP files always go to Downloads. |
 | A GIF or APNG file is too large | Reduce **Size** or **Frame rate** in **Conversion settings**. |
-| “Another export is still running” | Wait for the current export to finish or tap **Cancel** in its window. |
+| "Another export is still running" | Wait for the current export to finish or tap **Cancel** in its window. |
 
 Found a bug? [Open an issue](https://github.com/mochensky/sticker-emoji-gif-exporter/issues) and attach the error log, the name of your client and its version.
 
